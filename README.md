@@ -96,15 +96,18 @@ modified workflow cannot. Optionally require your approval per deployment.
 
 ## Apt repository settings
 
-Secrets (in the repository's `apt` environment, see above):
+Settings (in the repository's `apt` environment, see above):
 
-| Secret | |
-| --- | --- |
-| `APT_S3_ENDPOINT` | S3 URL, e.g. `https://s3.example.com` |
-| `APT_S3_BUCKET` | Bucket holding the repository |
-| `APT_S3_ACCESS_KEY_ID`, `APT_S3_SECRET_ACCESS_KEY` | Key with read and write access to that bucket only |
-| `APT_SIGNING_KEY` | ASCII-armored private signing key (ideally a signing subkey) |
-| `APT_SIGNING_KEY_PASSPHRASE` | Optional |
+| Setting | Kind | |
+| --- | --- | --- |
+| `APT_S3_ENDPOINT` | variable or secret | S3 URL, e.g. `https://s3.example.com` |
+| `APT_S3_BUCKET` | variable or secret | Bucket holding the repository |
+| `APT_S3_ACCESS_KEY_ID`, `APT_S3_SECRET_ACCESS_KEY` | secret | Key with read and write access to that bucket only |
+| `APT_SIGNING_KEY` | secret | ASCII-armored private signing key (ideally a signing subkey) |
+| `APT_SIGNING_KEY_PASSPHRASE` | secret | Optional |
+
+Where a setting may be either, a secret takes precedence over a variable of
+the same name.
 
 Optional variables: `APT_S3_REGION` (`garage`), `APT_SUITE` (`stable`),
 `APT_COMPONENT` (`main`), `APT_ORIGIN` / `APT_LABEL` (`apt-repo`),
@@ -182,10 +185,11 @@ deletes files that no longer exist, last. Pages, feeds and JSON get
 hour. It refuses to publish an empty build or to delete more than half of a
 bucket (`--allow-mass-delete`), and exits 78 when not configured.
 
-Secrets for a site repository, in its `site` environment (see "Keeping the
-secrets to tag builds"):
-`SITE_S3_ENDPOINT`, `SITE_S3_ACCESS_KEY_ID`, `SITE_S3_SECRET_ACCESS_KEY`.
-Optional variable: `SITE_S3_REGION` (default `garage`).
+Settings for a site repository, in its `site` environment (see "Keeping the
+secrets to tag builds"): the secrets `SITE_S3_ACCESS_KEY_ID` and
+`SITE_S3_SECRET_ACCESS_KEY`, and `SITE_S3_ENDPOINT` as a variable (or a
+secret, which takes precedence). Optional variable: `SITE_S3_REGION`
+(default `garage`). The bucket comes from `site.conf`.
 
 Garage setup per site, where the bucket is named after the domain:
 

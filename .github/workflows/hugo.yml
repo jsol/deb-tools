@@ -12,9 +12,10 @@
 # requests). Only the publish job, for tags, uses the "site" environment, so
 # the secrets can live there behind a deployment rule that allows only tags.
 # Publishing is skipped, with a notice, when the SITE_S3_* secrets are not set.
-# Secrets: SITE_S3_ENDPOINT, SITE_S3_ACCESS_KEY_ID, SITE_S3_SECRET_ACCESS_KEY
-# (a key with read/write access to this site's bucket only).
-# Optional variable: SITE_S3_REGION (default garage).
+# Secrets: SITE_S3_ACCESS_KEY_ID, SITE_S3_SECRET_ACCESS_KEY (a key with
+# read/write access to this site's bucket only).
+# Variable (or secret): SITE_S3_ENDPOINT. Optional variable: SITE_S3_REGION
+# (default garage).
 name: hugo
 
 on:
@@ -98,7 +99,8 @@ jobs:
       - name: Publish
         env:
           SITE_S3_BUCKET: ${{ needs.build.outputs.bucket }}
-          SITE_S3_ENDPOINT: ${{ secrets.SITE_S3_ENDPOINT }}
+          # Not confidential: a variable works too (a secret takes precedence).
+          SITE_S3_ENDPOINT: ${{ secrets.SITE_S3_ENDPOINT || vars.SITE_S3_ENDPOINT }}
           SITE_S3_ACCESS_KEY_ID: ${{ secrets.SITE_S3_ACCESS_KEY_ID }}
           SITE_S3_SECRET_ACCESS_KEY: ${{ secrets.SITE_S3_SECRET_ACCESS_KEY }}
           SITE_S3_REGION: ${{ vars.SITE_S3_REGION }}
