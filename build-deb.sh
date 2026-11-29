@@ -50,6 +50,7 @@ fi
 SRC_DIR=$(cd "$SRC_DIR" && pwd) || die "no such project directory"
 CONF=${DEB_CONF:-$SRC_DIR/packaging/deb.conf}
 OUT_DIR=${OUT_DIR:-$SRC_DIR/dist}
+env_deb_arch=${DEB_ARCH:-}
 DEB_ARCH=${DEB_ARCH:-amd64}
 LINT=${LINT:-}
 STYLE=simple
@@ -61,7 +62,7 @@ PKG_NAME= PKG_DESCRIPTION= PKG_SECTION=misc PKG_PRIORITY=optional
 PKG_MAINTAINER= PKG_DEPENDS= PKG_HOMEPAGE= PKG_LONG_DESCRIPTION=
 PKG_COPYRIGHT= PKG_LICENSE= PKG_LICENSE_FILE=
 GO_MAIN=. BIN_NAME=
-PKG_FILES=() SYSTEMD_UNITS=() PKG_LINTIAN_OVERRIDES=()
+PKG_FILES=() SYSTEMD_UNITS=() PKG_LINTIAN_OVERRIDES=() SYSTEMD_STOP_ON_REMOVE=yes
 BUILD_IMAGE= LINTIAN_PROFILE=
 if [ -f "$CONF" ]; then
 	# shellcheck source=/dev/null
@@ -74,6 +75,8 @@ if [ "$STYLE" = simple ]; then
 	[ -n "$PKG_NAME" ] || die "PKG_NAME is not set in $CONF"
 	[ -n "$PKG_DESCRIPTION" ] || die "PKG_DESCRIPTION is not set in $CONF"
 	BIN_NAME=${BIN_NAME:-$PKG_NAME}
+	# GO_MAIN= (empty): a package of files only, e.g. site configuration.
+	if [ -z "$GO_MAIN" ] && [ -z "$env_deb_arch" ]; then DEB_ARCH=all; fi
 else
 	PKG_NAME=$(sed -n 's/^Source:[[:space:]]*//p' "$SRC_DIR/debian/control" | head -1)
 	[ -n "$PKG_NAME" ] || die "debian/control has no Source field"
@@ -218,6 +221,7 @@ lint_debs() {
 	[ -n "$LINT" ] || return 0
 	if ! command -v lintian >/dev/null; then
 		[ "${IN_BUILD_CONTAINER:-}" = 1 ] || die "--lint needs lintian (apt-get install lintian)"
+		apt-get update -qq
 		apt-get install -y -qq --no-install-recommends lintian >/dev/null
 	fi
 	log "running lintian${LINTIAN_PROFILE:+ (profile $LINTIAN_PROFILE)}"
@@ -288,32 +292,37 @@ if [ "$STYLE" = debian ]; then
 fi
 
 # --- Native build ----------------------------------------------------------------
-if [ "${IN_BUILD_CONTAINER:-}" = 1 ]; then
-	export DEBIAN_FRONTEND=noninteractive
-	apt-get update -qq
-	apt-get install -y -qq --no-install-recommends golang-go ca-certificates >/dev/null
-	export GOPATH=/cache/gopath GOCACHE=/cache/gobuild GOMODCACHE=/cache/gopath/pkg/mod
-fi
-command -v go >/dev/null || die "go is not installed"
-# Let an older system Go fetch the toolchain go.mod asks for (checksum-verified).
-export GOTOOLCHAIN=${GOTOOLCHAIN_OVERRIDE:-auto}
+if [ -n "$GO_MAIN" ]; then
+	if [ "${IN_BUILD_CONTAINER:-}" = 1 ]; then
+		export DEBIAN_FRONTEND=noninteractive
+		apt-get update -qq
+		apt-get install -y -qq --no-install-recommends golang-go ca-certificates >/dev/null
+		export GOPATH=/cache/gopath GOCACHE=/cache/gobuild GOMODCACHE=/cache/gopath/pkg/mod
+	fi
+	command -v go >/dev/null || die "go is not installed"
+	# Let an older system Go fetch the toolchain go.mod asks for (checksum-verified).
+	export GOTOOLCHAIN=${GOTOOLCHAIN_OVERRIDE:-auto}
 
-case $DEB_ARCH in
-amd64) goarch=amd64 ;;
-arm64) goarch=arm64 ;;
-armhf) goarch=arm; export GOARM=7 ;;
-i386) goarch=386 ;;
-*) die "unsupported DEB_ARCH $DEB_ARCH" ;;
-esac
+	case $DEB_ARCH in
+	amd64) goarch=amd64 ;;
+	arm64) goarch=arm64 ;;
+	armhf) goarch=arm; export GOARM=7 ;;
+	i386) goarch=386 ;;
+	*) die "unsupported DEB_ARCH $DEB_ARCH" ;;
+	esac
+fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 root=$work/root
-mkdir -p "$root/DEBIAN" "$root/usr/bin" "$OUT_DIR"
+mkdir -p "$root/DEBIAN" "$OUT_DIR"
 
-log "compiling $GO_MAIN for linux/$goarch"
-(cd "$SRC_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch \
-	go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$root/usr/bin/$BIN_NAME" "$GO_MAIN")
+if [ -n "$GO_MAIN" ]; then
+	mkdir -p "$root/usr/bin"
+	log "compiling $GO_MAIN for linux/$goarch"
+	(cd "$SRC_DIR" && CGO_ENABLED=0 GOOS=linux GOARCH=$goarch \
+		go build -trimpath -buildvcs=false -ldflags="-s -w" -o "$root/usr/bin/$BIN_NAME" "$GO_MAIN")
+fi
 
 for entry in "${PKG_FILES[@]}"; do
 	src=${entry%%:*} dest=${entry#*:}
@@ -354,14 +363,17 @@ mkdir -p "$doc"
 overrides=$root/usr/share/lintian/overrides/$PKG_NAME
 mkdir -p "$(dirname "$overrides")"
 {
-	echo "# Go binary built with CGO_ENABLED=0 on purpose: no runtime dependencies."
-	echo "$PKG_NAME: statically-linked-binary [usr/bin/$BIN_NAME]"
+	if [ -n "$GO_MAIN" ]; then
+		echo "# Go binary built with CGO_ENABLED=0 on purpose: no runtime dependencies."
+		echo "$PKG_NAME: statically-linked-binary [usr/bin/$BIN_NAME]"
+	fi
 	for o in "${PKG_LINTIAN_OVERRIDES[@]}"; do echo "$PKG_NAME: $o"; done
 } >"$overrides"
+[ -s "$overrides" ] || rm -r "$root/usr/share/lintian" # nothing to override
 # Normalise permissions: dirs and the binary 0755, everything else 0644.
 find "$root" -path "$root/DEBIAN" -prune -o -type d -exec chmod 0755 {} +
 find "$root" -path "$root/DEBIAN" -prune -o -type f -exec chmod 0644 {} +
-chmod 0755 "$root/usr/bin/$BIN_NAME"
+if [ -n "$GO_MAIN" ]; then chmod 0755 "$root/usr/bin/$BIN_NAME"; fi
 
 # Maintainer scripts: reload systemd, restart on upgrade, stop on removal.
 # deb-systemd-invoke (init-system-helpers, Essential) skips units that are
@@ -379,6 +391,7 @@ if [ "\$1" = configure ] && [ -d /run/systemd/system ]; then
 	fi
 fi
 EOF
+	if [ "$SYSTEMD_STOP_ON_REMOVE" = yes ]; then
 	cat >"$root/DEBIAN/prerm" <<EOF
 #!/bin/sh
 set -e
@@ -386,6 +399,7 @@ if [ "\$1" = remove ] && [ -d /run/systemd/system ]; then
 	deb-systemd-invoke stop $units >/dev/null 2>&1 || true
 fi
 EOF
+	fi
 	cat >"$root/DEBIAN/postrm" <<EOF
 #!/bin/sh
 set -e
@@ -393,7 +407,7 @@ if [ -d /run/systemd/system ]; then
 	systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 EOF
-	chmod 0755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm" "$root/DEBIAN/postrm"
+	chmod 0755 "$root/DEBIAN/"*
 fi
 
 (cd "$root" && find . -path ./DEBIAN -prune -o -type f -printf '%P\0' | sort -z | xargs -0 md5sum) >"$root/DEBIAN/md5sums"
