@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
@@ -68,6 +69,25 @@ func (s *S3) Put(ctx context.Context, key string, data []byte, meta Meta) error 
 		minio.PutObjectOptions{ContentType: meta.ContentType, CacheControl: meta.CacheControl})
 	if err != nil {
 		return fmt.Errorf("store: put %s: %w", key, err)
+	}
+	return nil
+}
+
+// List returns every object in the bucket.
+func (s *S3) List(ctx context.Context) ([]Object, error) {
+	var out []Object
+	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Recursive: true}) {
+		if obj.Err != nil {
+			return nil, fmt.Errorf("store: list %s: %w", s.bucket, obj.Err)
+		}
+		out = append(out, Object{Key: obj.Key, Size: obj.Size, ETag: strings.Trim(obj.ETag, `"`)})
+	}
+	return out, nil
+}
+
+func (s *S3) Delete(ctx context.Context, key string) error {
+	if err := s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{}); err != nil {
+		return fmt.Errorf("store: delete %s: %w", key, err)
 	}
 	return nil
 }

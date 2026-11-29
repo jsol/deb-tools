@@ -9,6 +9,10 @@ projects: each project only keeps a `packaging/deb.conf` and a short workflow.
 | `build-deb.sh` | Builds `<project>/dist/*.deb`, from `packaging/deb.conf` or the project's own `debian/`. |
 | `cmd/apt-publish` | Go tool that adds `.deb` files to the apt repository, keeping other packages. |
 | `.github/workflows/deb.yml` | Reusable workflow: build, lint, release, publish. |
+| `build-site.sh` | Builds a Hugo site from its `site.conf`; `--publish` syncs it to its bucket. |
+| `cmd/site-publish` | Go tool that mirrors a built site into an S3 website bucket. |
+| `.github/workflows/hugo.yml` | Reusable workflow: build a Hugo site, publish it on tags. |
+| `examples/site.conf` | Annotated site config. |
 | `examples/deb.conf` | Annotated project config. |
 
 ## Using it in a project
@@ -132,3 +136,53 @@ git tag v1.0.1 && git tag -f v1 && git push origin v1.0.1 && git push -f origin 
 ```
 
 Breaking changes (to `deb.conf` or the workflow inputs) go in `v2`.
+
+## Hugo sites
+
+A site repository needs a `site.conf` (start from `examples/site.conf`) and
+`.github/workflows/site.yml`:
+
+```yaml
+name: site
+on:
+  push:
+    branches: [main]
+    tags: ["[0-9]*", "v[0-9]*"]
+  pull_request:
+  workflow_dispatch:
+jobs:
+  site:
+    uses: jsol/deb-tools/.github/workflows/hugo.yml@v1
+    secrets: inherit
+```
+
+Every push builds the site (with the Hugo version pinned in `site.conf`,
+installed from Hugo's releases and checked against their checksums); tag
+pushes also publish it. Locally, with your own `hugo`:
+
+```sh
+~/git/github.com/jsol/deb-tools/build-site.sh                       # build into public/
+~/git/github.com/jsol/deb-tools/build-site.sh --publish --dry-run   # show what would change
+~/git/github.com/jsol/deb-tools/build-site.sh --publish             # needs SITE_S3_* set
+```
+
+`site-publish` uploads only changed files (by MD5), assets before pages, and
+deletes files that no longer exist, last. Pages, feeds and JSON get
+`Cache-Control: no-cache`; Hugo's fingerprinted assets a year; other assets an
+hour. It refuses to publish an empty build or to delete more than half of a
+bucket (`--allow-mass-delete`), and exits 78 when not configured.
+
+Secrets for a site repository (or an environment named `site`):
+`SITE_S3_ENDPOINT`, `SITE_S3_ACCESS_KEY_ID`, `SITE_S3_SECRET_ACCESS_KEY`.
+Optional variable: `SITE_S3_REGION` (default `garage`).
+
+Garage setup per site, where the bucket is named after the domain:
+
+```sh
+garage bucket create example.com
+garage bucket website --allow --index-document index.html --error-document 404.html example.com
+garage key create site-example-com          # prints the key ID and secret once
+garage bucket allow --read --write example.com --key site-example-com
+```
+
+Then add the domain to the website socket's `[X-Caddy]` `FQDN=` list.

@@ -4,6 +4,8 @@ package store
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"errors"
 	"io/fs"
 	"maps"
@@ -28,6 +30,27 @@ type Meta struct {
 type Store interface {
 	Get(ctx context.Context, key string) ([]byte, error)
 	Put(ctx context.Context, key string, data []byte, meta Meta) error
+}
+
+// Object describes a stored object for syncing.
+type Object struct {
+	Key  string
+	Size int64
+	// ETag is the object's MD5 in hex for single-part uploads (S3, Garage);
+	// other values (multipart uploads) never match a local MD5.
+	ETag string
+}
+
+// SyncStore can also list and delete objects, for mirroring a directory.
+type SyncStore interface {
+	Store
+	List(ctx context.Context) ([]Object, error)
+	Delete(ctx context.Context, key string) error
+}
+
+func md5Hex(data []byte) string {
+	sum := md5.Sum(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // Mem is an in-memory Store. GetHook, if set, runs before every Get and can
@@ -65,6 +88,24 @@ func (m *Mem) Put(_ context.Context, key string, data []byte, meta Meta) error {
 	defer m.mu.Unlock()
 	m.objects[key] = append([]byte(nil), data...)
 	m.meta[key] = meta
+	return nil
+}
+
+func (m *Mem) List(_ context.Context) ([]Object, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []Object
+	for k, v := range m.objects {
+		out = append(out, Object{Key: k, Size: int64(len(v)), ETag: md5Hex(v)})
+	}
+	return out, nil
+}
+
+func (m *Mem) Delete(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objects, key)
+	delete(m.meta, key)
 	return nil
 }
 
@@ -111,6 +152,40 @@ func (d Dir) Get(_ context.Context, key string) ([]byte, error) {
 		return nil, ErrNotExist
 	}
 	return data, err
+}
+
+func (d Dir) List(_ context.Context) ([]Object, error) {
+	var out []Object
+	err := filepath.WalkDir(d.Root, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) && p == d.Root {
+				return fs.SkipAll // nothing stored yet
+			}
+			return err
+		}
+		if !e.Type().IsRegular() || strings.HasPrefix(e.Name(), ".tmp-") {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(d.Root, p)
+		out = append(out, Object{Key: filepath.ToSlash(rel), Size: int64(len(data)), ETag: md5Hex(data)})
+		return nil
+	})
+	return out, err
+}
+
+func (d Dir) Delete(_ context.Context, key string) error {
+	p, err := d.path(key)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func (d Dir) Put(_ context.Context, key string, data []byte, _ Meta) error {
