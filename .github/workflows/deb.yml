@@ -1,0 +1,138 @@
+# Reusable workflow: build a project's .deb, lint it, attach it to the GitHub
+# release for the tag, and publish it to the S3 apt repository.
+#
+# Call it from a project (which needs packaging/deb.conf):
+#
+#   jobs:
+#     deb:
+#       uses: jsol/deb-tools/.github/workflows/deb.yml@v1
+#       secrets: inherit
+#       permissions:
+#         contents: write
+#
+# Releases and publishing happen only for tag pushes. Publishing is skipped,
+# with a notice, when the APT_* secrets are not set (see README.md).
+name: deb
+
+on:
+  workflow_call:
+    inputs:
+      go-version-file:
+        description: Path to go.mod, for the Go version to build with
+        type: string
+        default: go.mod
+      lintian-fail-on:
+        description: lintian --fail-on levels
+        type: string
+        default: error,warning
+      publish:
+        description: Publish tag builds to the apt repository
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create the release and upload the .deb
+    outputs:
+      deb: ${{ steps.build.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags, for the version and changelog
+
+      - name: Check out deb-tools
+        uses: actions/checkout@v4
+        with:
+          repository: jsol/deb-tools
+          ref: ${{ github.job_workflow_sha }} # same version as this workflow
+          path: .deb-tools
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ inputs.go-version-file }}
+
+      - name: Build package
+        id: build
+        run: |
+          deb=$(.deb-tools/build-deb.sh --project "$GITHUB_WORKSPACE")
+          echo "path=$deb" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$deb")" >> "$GITHUB_OUTPUT"
+
+      - name: Lint package
+        env:
+          DEB: ${{ steps.build.outputs.path }}
+          FAIL_ON: ${{ inputs.lintian-fail-on }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends lintian
+          lintian --fail-on "$FAIL_ON" --info "$DEB"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: ${{ steps.build.outputs.path }}
+
+      - name: Attach to release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          DEB: ${{ steps.build.outputs.path }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" "$DEB" --clobber
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag' && inputs.publish
+    runs-on: ubuntu-24.04
+    environment: apt # optional protection rules; the secrets can live here
+    # One publisher at a time per project. Other projects sharing the apt repo
+    # are handled by publish-apt.sh re-checking Release before uploading.
+    concurrency:
+      group: apt-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check out deb-tools
+        uses: actions/checkout@v4
+        with:
+          repository: jsol/deb-tools
+          ref: ${{ github.job_workflow_sha }}
+          path: .deb-tools
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+
+      - name: Publish to apt repository
+        env:
+          APT_S3_ENDPOINT: ${{ secrets.APT_S3_ENDPOINT }}
+          APT_S3_BUCKET: ${{ secrets.APT_S3_BUCKET }}
+          APT_S3_ACCESS_KEY_ID: ${{ secrets.APT_S3_ACCESS_KEY_ID }}
+          APT_S3_SECRET_ACCESS_KEY: ${{ secrets.APT_S3_SECRET_ACCESS_KEY }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_KEY_PASSPHRASE: ${{ secrets.APT_SIGNING_KEY_PASSPHRASE }}
+          APT_S3_REGION: ${{ vars.APT_S3_REGION }}
+          APT_SUITE: ${{ vars.APT_SUITE }}
+          APT_COMPONENT: ${{ vars.APT_COMPONENT }}
+          APT_ORIGIN: ${{ vars.APT_ORIGIN }}
+          APT_LABEL: ${{ vars.APT_LABEL }}
+          APT_KEY_FILE: ${{ vars.APT_KEY_FILE }}
+          DEB: dist/${{ needs.build.outputs.deb }}
+        run: |
+          # Empty optional settings would override the script's defaults.
+          for v in APT_S3_REGION APT_SUITE APT_COMPONENT APT_ORIGIN APT_LABEL APT_KEY_FILE APT_SIGNING_KEY_PASSPHRASE; do
+            [ -n "${!v}" ] || unset "$v"
+          done
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends rclone apt-utils
+          code=0
+          .deb-tools/publish-apt.sh --native "$DEB" || code=$?
+          if [ "$code" = 78 ]; then
+            echo "::notice::apt publishing skipped: APT_* secrets are not configured"
+            exit 0
+          fi
+          exit "$code"
