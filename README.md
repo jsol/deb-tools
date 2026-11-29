@@ -6,15 +6,35 @@ projects: each project only keeps a `packaging/deb.conf` and a short workflow.
 
 | File | What it does |
 | --- | --- |
-| `build-deb.sh` | Builds `<project>/dist/<pkg>_<version>_<arch>.deb` from `packaging/deb.conf`. |
+| `build-deb.sh` | Builds `<project>/dist/*.deb`, from `packaging/deb.conf` or the project's own `debian/`. |
 | `cmd/apt-publish` | Go tool that adds `.deb` files to the apt repository, keeping other packages. |
 | `.github/workflows/deb.yml` | Reusable workflow: build, lint, release, publish. |
 | `examples/deb.conf` | Annotated project config. |
 
 ## Using it in a project
 
-1. Add `packaging/deb.conf` (start from `examples/deb.conf`).
-2. Add `.github/workflows/deb.yml`:
+Two kinds of projects are supported:
+
+- **Simple:** `packaging/deb.conf` describes the package (start from
+  `examples/deb.conf`). A static Go binary (`CGO_ENABLED=0`) is built and
+  assembled with `dpkg-deb`, together with the files you list. The package
+  installs on any Debian or Ubuntu release.
+- **Debian:** the project has its own `debian/` directory (debhelper), for
+  anything beyond that: CGO, conffiles, sysusers, man pages, several binary
+  packages. `build-deb.sh` runs `dpkg-buildpackage` in a container of the
+  target release, after installing the build dependencies from
+  `debian/control`. An optional `packaging/deb.conf` only sets:
+
+  ```sh
+  BUILD_IMAGE=docker.io/library/ubuntu:26.04   # default ubuntu:24.04
+  LINTIAN_PROFILE=ubuntu
+  ```
+
+  The version comes from `debian/changelog`. Untagged builds get a snapshot
+  entry such as `1.2.0+3.gabc1234` (commits since the changelog last
+  changed); a tag that does not match the changelog gives a warning.
+
+Then add `.github/workflows/deb.yml`:
 
    ```yaml
    name: deb
@@ -39,13 +59,16 @@ run only builds and uploads it as an artifact.
 From inside the project:
 
 ```sh
-~/git/github.com/jsol/deb-tools/build-deb.sh
+~/git/github.com/jsol/deb-tools/build-deb.sh --lint
 go run github.com/jsol/deb-tools/cmd/apt-publish@latest dist/*.deb   # needs APT_* set
 ```
 
-On Debian/Ubuntu `build-deb.sh` runs directly. Elsewhere (e.g. Fedora) it
-re-runs itself in an `ubuntu:24.04` container using podman or docker; force
-either mode with `--native` or `--container`. `apt-publish` is a plain Go
+Simple projects build directly on Debian/Ubuntu and in a container of
+`BUILD_IMAGE` elsewhere (e.g. Fedora); Debian-style projects always use the
+container. Both podman (rootless, with SELinux) and docker work. Force either
+mode with `--native` or `--container`. `--lint` runs lintian in the build
+environment and fails on errors and warnings (`LINTIAN_FAIL_ON` changes the
+levels). `apt-publish` is a plain Go
 program and needs no container or external tools. `apt-publish --dir DIR`
 writes the repository to a local directory instead of S3.
 

@@ -35,8 +35,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write # create the release and upload the .deb
-    outputs:
-      deb: ${{ steps.build.outputs.name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,35 +51,31 @@ jobs:
         with:
           go-version-file: ${{ inputs.go-version-file }}
 
-      - name: Build package
-        id: build
-        run: |
-          deb=$(.deb-tools/build-deb.sh --project "$GITHUB_WORKSPACE")
-          echo "path=$deb" >> "$GITHUB_OUTPUT"
-          echo "name=$(basename "$deb")" >> "$GITHUB_OUTPUT"
-
-      - name: Lint package
+      # Projects with a debian/ directory build in a container of their
+      # BUILD_IMAGE; simple ones natively (lintian is needed for those).
+      - name: Build and lint packages
         env:
-          DEB: ${{ steps.build.outputs.path }}
-          FAIL_ON: ${{ inputs.lintian-fail-on }}
+          LINTIAN_FAIL_ON: ${{ inputs.lintian-fail-on }}
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends lintian
-          lintian --fail-on "$FAIL_ON" --info "$DEB"
+          if [ ! -f debian/control ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends lintian
+          fi
+          .deb-tools/build-deb.sh --project "$GITHUB_WORKSPACE" --lint
 
       - uses: actions/upload-artifact@v4
         with:
           name: deb
-          path: ${{ steps.build.outputs.path }}
+          path: dist/*.deb
+          if-no-files-found: error
 
       - name: Attach to release
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-          DEB: ${{ steps.build.outputs.path }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
-          gh release upload "$TAG" "$DEB" --clobber
+          gh release upload "$TAG" dist/*.deb --clobber
 
   publish:
     needs: build
@@ -127,7 +121,6 @@ jobs:
           APT_ORIGIN: ${{ vars.APT_ORIGIN }}
           APT_LABEL: ${{ vars.APT_LABEL }}
           APT_KEY_FILE: ${{ vars.APT_KEY_FILE }}
-          DEB: dist/${{ needs.build.outputs.deb }}
         run: |
           # Empty optional settings would override the script's defaults.
           for v in APT_S3_REGION APT_SUITE APT_COMPONENT APT_ORIGIN APT_LABEL APT_KEY_FILE APT_SIGNING_KEY_PASSPHRASE; do
@@ -135,7 +128,7 @@ jobs:
           done
           (cd .deb-tools && go build -trimpath -o "$RUNNER_TEMP/apt-publish" ./cmd/apt-publish)
           code=0
-          "$RUNNER_TEMP/apt-publish" "$DEB" || code=$?
+          "$RUNNER_TEMP/apt-publish" dist/*.deb || code=$?
           if [ "$code" = 78 ]; then
             echo "::notice::apt publishing skipped: APT_* secrets are not configured"
             exit 0

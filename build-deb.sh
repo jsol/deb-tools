@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
-# Build a .deb for a Go service, part of deb-tools. Everything project-specific
-# lives in the project's packaging/deb.conf (see examples/deb.conf).
+# Build .deb packages for a Go project, part of deb-tools.
 #
-# Usage: build-deb.sh [--project DIR] [--native | --container]
+# Usage: build-deb.sh [--project DIR] [--lint] [--native | --container]
 #
 # The project is DIR, or else the git repository containing the current
-# directory. The .deb is written to <project>/dist and its path printed.
+# directory. Packages are written to <project>/dist, one path per line on
+# stdout. --lint runs lintian on them (in the build environment) and fails on
+# errors and warnings.
 #
-# On Debian/Ubuntu (including GitHub's ubuntu runners) it builds natively.
-# Anywhere else (e.g. Fedora) it re-runs itself inside an Ubuntu container
-# with podman or docker. --native / --container force either mode.
+# Two kinds of projects:
+#  - Simple: packaging/deb.conf describes the package (see examples/deb.conf);
+#    a static Go binary is built and assembled with dpkg-deb. On Debian/Ubuntu
+#    (including GitHub's runners) this runs natively, elsewhere (e.g. Fedora)
+#    in an Ubuntu container with podman or docker.
+#  - Debian: the project has its own debian/ directory, built with
+#    dpkg-buildpackage. This always runs in a container of BUILD_IMAGE (set it
+#    in an optional packaging/deb.conf) so the target release's build
+#    dependencies are used. Untagged builds get a snapshot changelog entry.
+# --native / --container force either mode.
 #
 # Environment overrides:
 #   VERSION        package version (default: derived from git tags)
@@ -30,7 +38,8 @@ while [ $# -gt 0 ]; do
 	--container) mode=container ;;
 	--project) [ $# -ge 2 ] || die "--project needs a directory"; SRC_DIR=$2; shift ;;
 	--project=*) SRC_DIR=${1#--project=} ;;
-	*) die "unknown argument: $1 (use --project DIR, --native or --container)" ;;
+	--lint) LINT=1 ;;
+	*) die "unknown argument: $1 (use --project DIR, --lint, --native or --container)" ;;
 	esac
 	shift
 done
@@ -41,22 +50,37 @@ fi
 SRC_DIR=$(cd "$SRC_DIR" && pwd) || die "no such project directory"
 CONF=${DEB_CONF:-$SRC_DIR/packaging/deb.conf}
 OUT_DIR=${OUT_DIR:-$SRC_DIR/dist}
-BUILD_IMAGE=${BUILD_IMAGE:-docker.io/library/ubuntu:24.04}
 DEB_ARCH=${DEB_ARCH:-amd64}
-
-[ -f "$CONF" ] || die "missing config $CONF"
+LINT=${LINT:-}
+STYLE=simple
+[ -f "$SRC_DIR/debian/control" ] && STYLE=debian
 
 # --- Project config -----------------------------------------------------------
+env_build_image=${BUILD_IMAGE:-}
 PKG_NAME= PKG_DESCRIPTION= PKG_SECTION=misc PKG_PRIORITY=optional
 PKG_MAINTAINER= PKG_DEPENDS= PKG_HOMEPAGE= PKG_LONG_DESCRIPTION=
 PKG_COPYRIGHT= PKG_LICENSE= PKG_LICENSE_FILE=
 GO_MAIN=. BIN_NAME=
 PKG_FILES=() SYSTEMD_UNITS=() PKG_LINTIAN_OVERRIDES=()
-# shellcheck source=/dev/null
-. "$CONF"
-[ -n "$PKG_NAME" ] || die "PKG_NAME is not set in $CONF"
-[ -n "$PKG_DESCRIPTION" ] || die "PKG_DESCRIPTION is not set in $CONF"
-BIN_NAME=${BIN_NAME:-$PKG_NAME}
+BUILD_IMAGE= LINTIAN_PROFILE=
+if [ -f "$CONF" ]; then
+	# shellcheck source=/dev/null
+	. "$CONF"
+elif [ "$STYLE" = simple ]; then
+	die "missing config $CONF (or a debian/ directory)"
+fi
+BUILD_IMAGE=${env_build_image:-${BUILD_IMAGE:-docker.io/library/ubuntu:24.04}}
+if [ "$STYLE" = simple ]; then
+	[ -n "$PKG_NAME" ] || die "PKG_NAME is not set in $CONF"
+	[ -n "$PKG_DESCRIPTION" ] || die "PKG_DESCRIPTION is not set in $CONF"
+	BIN_NAME=${BIN_NAME:-$PKG_NAME}
+else
+	PKG_NAME=$(sed -n 's/^Source:[[:space:]]*//p' "$SRC_DIR/debian/control" | head -1)
+	[ -n "$PKG_NAME" ] || die "debian/control has no Source field"
+	# "pkg (1.2.3-1) suite; urgency=..." -> 1.2.3-1
+	CHANGELOG_VERSION=$(sed -n '1s/^[^ ]* (\([^)]*\)).*/\1/p' "$SRC_DIR/debian/changelog" 2>/dev/null)
+	[ -n "$CHANGELOG_VERSION" ] || die "cannot read the version from debian/changelog"
+fi
 
 # --- Version and maintainer (resolved on the host, where git works) -----------
 git_version() {
@@ -76,8 +100,30 @@ git_version() {
 	echo "$d"
 }
 
+# Debian-style projects: the changelog version, plus "+<commits since the
+# changelog last changed>.g<sha>" for snapshot builds.
+debian_version() {
+	local d since n
+	if d=$(git -C "$SRC_DIR" describe --tags --exact-match 2>/dev/null); then
+		d=${d#v}
+		[ "$d" = "$CHANGELOG_VERSION" ] ||
+			log "warning: tag $d does not match debian/changelog ($CHANGELOG_VERSION); add a changelog entry"
+	else
+		since=$(git -C "$SRC_DIR" log -1 --format=%H -- debian/changelog 2>/dev/null) || since=
+		n=$(git -C "$SRC_DIR" rev-list --count ${since:+"$since..HEAD"} HEAD 2>/dev/null) || n=0
+		d=$CHANGELOG_VERSION
+		[ "$n" = 0 ] || d="$d+$n.g$(git -C "$SRC_DIR" rev-parse --short HEAD)"
+	fi
+	if [ -n "$(git -C "$SRC_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+		case $d in *+*) d="$d.dirty" ;; *) d="$d+dirty" ;; esac
+	fi
+	echo "$d"
+}
+
 if [ -z "${VERSION:-}" ]; then
-	if [ "${GITHUB_REF_TYPE:-}" = tag ]; then
+	if [ "$STYLE" = debian ]; then
+		VERSION=$(debian_version)
+	elif [ "${GITHUB_REF_TYPE:-}" = tag ]; then
 		VERSION=${GITHUB_REF_NAME#v}
 	else
 		VERSION=$(git_version) || die "cannot derive version from git; set VERSION"
@@ -97,9 +143,12 @@ if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
 fi
 export SOURCE_DATE_EPOCH
 
-# Changelog entries: commit subjects since the previous tag.
+# Changelog entries: commit subjects since the previous tag (Debian-style
+# projects: since debian/changelog last changed).
 if [ -z "${DEB_CHANGES:-}" ]; then
-	if git -C "$SRC_DIR" describe --tags --exact-match >/dev/null 2>&1; then
+	if [ "$STYLE" = debian ]; then
+		prev=$(git -C "$SRC_DIR" log -1 --format=%H -- debian/changelog 2>/dev/null || true)
+	elif git -C "$SRC_DIR" describe --tags --exact-match >/dev/null 2>&1; then
 		prev=$(git -C "$SRC_DIR" describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
 	else
 		prev=$(git -C "$SRC_DIR" describe --tags --abbrev=0 2>/dev/null || true)
@@ -117,8 +166,18 @@ is_debian_like() {
 }
 
 if [ "$mode" = auto ]; then
-	if is_debian_like; then mode=native; else mode=container; fi
+	if [ "$STYLE" = debian ] || ! is_debian_like; then mode=container; else mode=native; fi
 fi
+
+# Files that make up the source: tracked plus untracked-but-not-ignored, so
+# build artifacts and local junk never end up in a Debian-style build.
+source_list() { # OUT_FILE
+	if git -C "$SRC_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+		git -C "$SRC_DIR" ls-files -z --cached --others --exclude-standard >"$1"
+	else
+		(cd "$SRC_DIR" && find . \( -name .git -o -path ./dist \) -prune -o -type f -printf '%P\0') >"$1"
+	fi
+}
 
 if [ "$mode" = container ]; then
 	engine=${CONTAINER_ENGINE:-}
@@ -132,8 +191,12 @@ if [ "$mode" = container ]; then
 	owner=
 	if ! "$engine" --version 2>/dev/null | grep -qi podman; then owner="$(id -u):$(id -g)"; fi
 	case $CONF in "$SRC_DIR"/*) rel_conf=${CONF#"$SRC_DIR"/} ;; *) die "config must be inside the project: $CONF" ;; esac
+	if [ "$STYLE" = debian ]; then source_list "$OUT_DIR/.deb-tools-sources"; fi
+	extra_env=()
+	for v in GOPROXY GOPRIVATE GONOSUMDB GOFLAGS; do [ -n "${!v:-}" ] && extra_env+=(-e "$v"); done
 	log "building $PKG_NAME $VERSION ($DEB_ARCH) in $BUILD_IMAGE via $engine"
-	exec "$engine" run --rm \
+	set +e
+	"$engine" run --rm \
 		--security-opt label=disable \
 		-v "$SRC_DIR:/src:ro" \
 		-v "$SCRIPT_DIR:/tools:ro" \
@@ -143,7 +206,85 @@ if [ "$mode" = container ]; then
 		-e SRC_DIR=/src -e OUT_DIR=/out -e DEB_CONF="/src/$rel_conf" \
 		-e SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" -e DEB_CHANGES="$DEB_CHANGES" \
 		-e OUT_OWNER="$owner" -e IN_BUILD_CONTAINER=1 -e HOST_OUT_DIR="$OUT_DIR" \
+		-e LINT="$LINT" -e LINTIAN_FAIL_ON="${LINTIAN_FAIL_ON:-}" -e BUILD_IMAGE="$BUILD_IMAGE" "${extra_env[@]}" \
 		"$BUILD_IMAGE" bash /tools/build-deb.sh --project /src --native
+	status=$?
+	rm -f "$OUT_DIR/.deb-tools-sources"
+	exit $status
+fi
+
+# Run lintian on the given packages, in this (build) environment.
+lint_debs() {
+	[ -n "$LINT" ] || return 0
+	if ! command -v lintian >/dev/null; then
+		[ "${IN_BUILD_CONTAINER:-}" = 1 ] || die "--lint needs lintian (apt-get install lintian)"
+		apt-get install -y -qq --no-install-recommends lintian >/dev/null
+	fi
+	log "running lintian${LINTIAN_PROFILE:+ (profile $LINTIAN_PROFILE)}"
+	lintian ${LINTIAN_PROFILE:+--profile "$LINTIAN_PROFILE"} --fail-on "${LINTIAN_FAIL_ON:-error,warning}" --info "$@" >&2 ||
+		die "lintian failed"
+}
+
+# Print package paths as the caller sees them (the host, in container mode).
+report() {
+	local deb
+	for deb in "$@"; do
+		[ -n "${OUT_OWNER:-}" ] && chown "$OUT_OWNER" "$deb"
+		deb="${HOST_OUT_DIR:-$OUT_DIR}/$(basename "$deb")"
+		log "wrote $deb"
+		echo "$deb"
+	done
+}
+
+# --- Debian-style build (dpkg-buildpackage) ------------------------------------------
+if [ "$STYLE" = debian ]; then
+	work=$(mktemp -d)
+	trap 'rm -rf "$work"' EXIT
+	tree=$work/$PKG_NAME
+	mkdir -p "$tree" "$OUT_DIR"
+	list=$OUT_DIR/.deb-tools-sources
+	[ -f "$list" ] || { list=$work/sources; source_list "$list"; }
+	while IFS= read -r -d '' f; do
+		# Tracked files deleted in the working tree are skipped.
+		[ -e "$SRC_DIR/$f" ] || [ -L "$SRC_DIR/$f" ] || continue
+		(cd "$SRC_DIR" && cp --parents -a -t "$tree" -- "$f")
+	done <"$list"
+
+	if [ "$VERSION" != "$CHANGELOG_VERSION" ]; then
+		dist=$(sed -n '1s/^[^)]*) \([^;]*\);.*/\1/p' "$tree/debian/changelog")
+		maint=$(sed -n 's/^ -- \(.*>\)  .*/\1/p' "$tree/debian/changelog" | head -1)
+		{
+			echo "$PKG_NAME ($VERSION) ${dist:-unstable}; urgency=medium"
+			echo
+			while IFS= read -r line; do [ -n "$line" ] && echo "  * $line"; done <<<"$DEB_CHANGES"
+			echo
+			echo " -- ${maint:-$DEB_MAINTAINER}  $(LC_ALL=C date -u -R -d "@$SOURCE_DATE_EPOCH")"
+			echo
+			cat "$tree/debian/changelog"
+		} >"$work/changelog" && mv "$work/changelog" "$tree/debian/changelog"
+		log "snapshot version $VERSION (debian/changelog has $CHANGELOG_VERSION)"
+	fi
+
+	if [ "${IN_BUILD_CONTAINER:-}" = 1 ]; then
+		export DEBIAN_FRONTEND=noninteractive
+		apt-get update -qq
+		apt-get install -y -qq --no-install-recommends dpkg-dev ca-certificates >/dev/null
+		(cd "$tree" && apt-get build-dep -y -qq --no-install-recommends ./ >/dev/null)
+		export HOME=$work/home GOMODCACHE=/cache/gomod GOPATH=/cache/gopath
+		mkdir -p "$HOME"
+	fi
+	log "dpkg-buildpackage for $PKG_NAME $VERSION ($DEB_ARCH)"
+	(cd "$tree" && dpkg-buildpackage --build=binary --no-sign --host-arch="$DEB_ARCH" >&2) ||
+		die "dpkg-buildpackage failed"
+	debs=()
+	for f in "$work"/*.deb; do
+		[ -f "$f" ] || continue
+		cp "$f" "$OUT_DIR/" && debs+=("$OUT_DIR/$(basename "$f")")
+	done
+	[ ${#debs[@]} -gt 0 ] || die "dpkg-buildpackage produced no .deb"
+	lint_debs "${debs[@]}"
+	report "${debs[@]}"
+	exit 0
 fi
 
 # --- Native build ----------------------------------------------------------------
@@ -276,7 +417,5 @@ fi
 
 deb="$OUT_DIR/${PKG_NAME}_${VERSION}_${DEB_ARCH}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$deb" >/dev/null
-[ -n "${OUT_OWNER:-}" ] && chown "$OUT_OWNER" "$deb"
-deb="${HOST_OUT_DIR:-$OUT_DIR}/$(basename "$deb")" # path as the caller sees it
-log "wrote $deb"
-echo "$deb"
+lint_debs "$deb"
+report "$deb"
