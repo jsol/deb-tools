@@ -8,6 +8,9 @@
 #       uses: jsol/deb-tools/.github/workflows/hugo.yml@v1
 #       secrets: inherit
 #
+# The build job needs no secrets and runs for any event (pushes, pull
+# requests). Only the publish job, for tags, uses the "site" environment, so
+# the secrets can live there behind a deployment rule that allows only tags.
 # Publishing is skipped, with a notice, when the SITE_S3_* secrets are not set.
 # Secrets: SITE_S3_ENDPOINT, SITE_S3_ACCESS_KEY_ID, SITE_S3_SECRET_ACCESS_KEY
 # (a key with read/write access to this site's bucket only).
@@ -18,15 +21,12 @@ on:
   workflow_call:
 
 jobs:
-  site:
+  build:
     runs-on: ubuntu-24.04
-    environment: site # optional protection rules; the secrets can live here
-    # One publish at a time per site.
-    concurrency:
-      group: site-publish
-      cancel-in-progress: false
     permissions:
       contents: read
+    outputs:
+      bucket: ${{ steps.build.outputs.bucket }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -53,33 +53,60 @@ jobs:
           echo "$RUNNER_TEMP/hugo" >> "$GITHUB_PATH"
 
       - name: Build site
-        run: .deb-tools/build-site.sh --project "$GITHUB_WORKSPACE"
+        id: build
+        run: |
+          .deb-tools/build-site.sh --project "$GITHUB_WORKSPACE"
+          bucket=$(bash -c '. ./site.conf; u=${SITE_URL#*://}; echo "${SITE_BUCKET:-${u%%[/:]*}}"')
+          echo "bucket=$bucket" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
           name: site
           path: public
+          include-hidden-files: true # e.g. .well-known/
           if-no-files-found: error
 
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    environment: site # restrict it to tags in the repository's settings
+    # One publish at a time per site.
+    concurrency:
+      group: site-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check out deb-tools
+        uses: actions/checkout@v4
+        with:
+          repository: jsol/deb-tools
+          ref: ${{ github.job_workflow_sha }}
+          path: .deb-tools
+
       - uses: actions/setup-go@v5
-        if: github.ref_type == 'tag'
         with:
           go-version-file: .deb-tools/go.mod
           cache-dependency-path: .deb-tools/go.sum
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: public
+
       - name: Publish
-        if: github.ref_type == 'tag'
         env:
+          SITE_S3_BUCKET: ${{ needs.build.outputs.bucket }}
           SITE_S3_ENDPOINT: ${{ secrets.SITE_S3_ENDPOINT }}
           SITE_S3_ACCESS_KEY_ID: ${{ secrets.SITE_S3_ACCESS_KEY_ID }}
           SITE_S3_SECRET_ACCESS_KEY: ${{ secrets.SITE_S3_SECRET_ACCESS_KEY }}
           SITE_S3_REGION: ${{ vars.SITE_S3_REGION }}
         run: |
           [ -n "$SITE_S3_REGION" ] || unset SITE_S3_REGION
-          bucket=$(bash -c '. ./site.conf; u=${SITE_URL#*://}; echo "${SITE_BUCKET:-${u%%[/:]*}}"')
           (cd .deb-tools && go build -trimpath -o "$RUNNER_TEMP/site-publish" ./cmd/site-publish)
           code=0
-          SITE_S3_BUCKET=$bucket "$RUNNER_TEMP/site-publish" public || code=$?
+          "$RUNNER_TEMP/site-publish" public || code=$?
           if [ "$code" = 78 ]; then
             echo "::notice::site publishing skipped: SITE_S3_* secrets are not configured"
             exit 0

@@ -83,10 +83,20 @@ writes the repository to a local directory instead of S3.
 `.dirty`. Override with `VERSION=`. The changelog lists the commit subjects
 since the previous tag.
 
+## Keeping the secrets to tag builds
+
+Both workflows build in a job without secrets, for any push or pull request,
+and publish in a separate job that runs only for tags and is the only one
+using an environment: `apt` for packages, `site` for Hugo sites. Put the
+secrets below in those environments (Settings > Environments) rather than in
+the repository, and restrict each environment with "Deployment branches and
+tags" > "Selected branches and tags" to the tag patterns `[0-9]*` and
+`v[0-9]*`. Then only tag runs ever receive the keys; a pushed branch with a
+modified workflow cannot. Optionally require your approval per deployment.
+
 ## Apt repository settings
 
-Secrets (organization secrets work for all projects at once, or put them in
-an `apt` environment):
+Secrets (in the repository's `apt` environment, see above):
 
 | Secret | |
 | --- | --- |
@@ -172,7 +182,8 @@ deletes files that no longer exist, last. Pages, feeds and JSON get
 hour. It refuses to publish an empty build or to delete more than half of a
 bucket (`--allow-mass-delete`), and exits 78 when not configured.
 
-Secrets for a site repository (or an environment named `site`):
+Secrets for a site repository, in its `site` environment (see "Keeping the
+secrets to tag builds"):
 `SITE_S3_ENDPOINT`, `SITE_S3_ACCESS_KEY_ID`, `SITE_S3_SECRET_ACCESS_KEY`.
 Optional variable: `SITE_S3_REGION` (default `garage`).
 
