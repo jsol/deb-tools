@@ -89,7 +89,7 @@ jobs:
     runs-on: ubuntu-24.04
     environment: apt # optional protection rules; the secrets can live here
     # One publisher at a time per project. Other projects sharing the apt repo
-    # are handled by publish-apt.sh re-checking Release before uploading.
+    # are handled by apt-publish re-checking Release before uploading.
     concurrency:
       group: apt-publish
       cancel-in-progress: false
@@ -102,6 +102,11 @@ jobs:
           repository: jsol/deb-tools
           ref: ${{ github.job_workflow_sha }}
           path: .deb-tools
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .deb-tools/go.mod
+          cache-dependency-path: .deb-tools/go.sum
 
       - uses: actions/download-artifact@v4
         with:
@@ -128,9 +133,9 @@ jobs:
           for v in APT_S3_REGION APT_SUITE APT_COMPONENT APT_ORIGIN APT_LABEL APT_KEY_FILE APT_SIGNING_KEY_PASSPHRASE; do
             [ -n "${!v}" ] || unset "$v"
           done
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends rclone apt-utils
+          (cd .deb-tools && go build -trimpath -o "$RUNNER_TEMP/apt-publish" ./cmd/apt-publish)
           code=0
-          .deb-tools/publish-apt.sh --native "$DEB" || code=$?
+          "$RUNNER_TEMP/apt-publish" "$DEB" || code=$?
           if [ "$code" = 78 ]; then
             echo "::notice::apt publishing skipped: APT_* secrets are not configured"
             exit 0

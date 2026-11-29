@@ -7,7 +7,7 @@ projects: each project only keeps a `packaging/deb.conf` and a short workflow.
 | File | What it does |
 | --- | --- |
 | `build-deb.sh` | Builds `<project>/dist/<pkg>_<version>_<arch>.deb` from `packaging/deb.conf`. |
-| `publish-apt.sh` | Adds `.deb` files to the apt repository, keeping other packages. |
+| `cmd/apt-publish` | Go tool that adds `.deb` files to the apt repository, keeping other packages. |
 | `.github/workflows/deb.yml` | Reusable workflow: build, lint, release, publish. |
 | `examples/deb.conf` | Annotated project config. |
 
@@ -40,12 +40,14 @@ From inside the project:
 
 ```sh
 ~/git/github.com/jsol/deb-tools/build-deb.sh
-~/git/github.com/jsol/deb-tools/publish-apt.sh dist/*.deb   # needs APT_* set
+go run github.com/jsol/deb-tools/cmd/apt-publish@latest dist/*.deb   # needs APT_* set
 ```
 
-On Debian/Ubuntu the scripts run directly. Elsewhere (e.g. Fedora) they re-run
-themselves in an `ubuntu:24.04` container using podman or docker. Force either
-mode with `--native` or `--container`.
+On Debian/Ubuntu `build-deb.sh` runs directly. Elsewhere (e.g. Fedora) it
+re-runs itself in an `ubuntu:24.04` container using podman or docker; force
+either mode with `--native` or `--container`. `apt-publish` is a plain Go
+program and needs no container or external tools. `apt-publish --dir DIR`
+writes the repository to a local directory instead of S3.
 
 ## Versions
 
@@ -71,11 +73,16 @@ Optional variables: `APT_S3_REGION` (`garage`), `APT_SUITE` (`stable`),
 `APT_COMPONENT` (`main`), `APT_ORIGIN` / `APT_LABEL` (`apt-repo`),
 `APT_KEY_FILE` (`archive-key.asc`).
 
-`publish-apt.sh` exits with 78 when it is not configured, which the workflow
+`apt-publish` exits with 78 when it is not configured, which the workflow
 reports as a skipped step. It never overwrites a published `.deb` with
-different content. Garage has no conditional writes, so instead of a lock it
-re-checks `Release` right before uploading and redoes the merge if another
-publisher changed it.
+different content, and stops if the repository cannot be read rather than
+treating it as empty. It verifies the existing indexes against `Release`
+and uploads in an order that keeps the repository consistent for clients:
+packages, then indexes, then `Release.gpg`, `Release` and `InRelease`.
+Garage has no conditional writes, so instead of a lock it re-checks `Release`
+right before uploading and redoes the merge if another publisher changed it.
+
+Run the tests with `go test -race ./...`.
 
 Clients:
 
