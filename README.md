@@ -94,6 +94,28 @@ tags" > "Selected branches and tags" to the tag patterns `[0-9]*` and
 `v[0-9]*`. Then only tag runs ever receive the keys; a pushed branch with a
 modified workflow cannot. Optionally require your approval per deployment.
 
+### Setting it up from the command line
+
+`gh-setup.sh` does all of the above with the GitHub CLI (`gh auth login`
+first), from a config file kept outside git, e.g. next to other server
+secrets:
+
+```sh
+gh-setup.sh apt  --config ~/server-config/github/apt.conf --workflow        # in a package checkout
+gh-setup.sh site --config ~/server-config/github/site-example.com.conf --repo OWNER/site
+```
+
+It creates the environment, allows only the two tag patterns to deploy to
+it, and stores the settings: keys as secrets (passed to `gh` on stdin, never
+as arguments), the rest as variables. `--workflow` also writes the caller
+workflow if the project lacks one; `--dry-run` shows what would change. It is
+safe to run again (e.g. after rotating a key), and points out settings that
+are left over in the environment, or duplicated at repository level. See
+`examples/github-apt.conf` and `examples/github-site.conf` for the keys.
+
+Environments in private repositories need a paid GitHub plan; public
+repositories have them for free.
+
 ## Apt repository settings
 
 Settings (in the repository's `apt` environment, see above):
