@@ -160,6 +160,16 @@ if [ -z "${DEB_CHANGES:-}" ]; then
 	[ -n "$DEB_CHANGES" ] || DEB_CHANGES="Package build."
 fi
 
+# The changelog's items: "  * subject", wrapped at 80 columns (lintian:
+# debian-changelog-line-too-long), continuation lines indented by four.
+changelog_items() {
+	local line
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		printf '%s\n' "$line" | fold -s -w 76 | sed -e 's/ *$//' -e '1s/^/  * /' -e '2,$s/^/    /'
+	done <<<"$DEB_CHANGES"
+}
+
 # --- Native or container -------------------------------------------------------
 is_debian_like() {
 	[ -r /etc/os-release ] || return 1
@@ -260,7 +270,7 @@ if [ "$STYLE" = debian ]; then
 		{
 			echo "$PKG_NAME ($VERSION) ${dist:-unstable}; urgency=medium"
 			echo
-			while IFS= read -r line; do [ -n "$line" ] && echo "  * $line"; done <<<"$DEB_CHANGES"
+			changelog_items
 			echo
 			echo " -- ${maint:-$DEB_MAINTAINER}  $(LC_ALL=C date -u -R -d "@$SOURCE_DATE_EPOCH")"
 			echo
@@ -355,7 +365,7 @@ mkdir -p "$doc"
 {
 	echo "$PKG_NAME ($VERSION) unstable; urgency=medium"
 	echo
-	while IFS= read -r line; do [ -n "$line" ] && echo "  * $line"; done <<<"$DEB_CHANGES"
+	changelog_items
 	echo
 	echo " -- $DEB_MAINTAINER  $(LC_ALL=C date -u -R -d "@$SOURCE_DATE_EPOCH")"
 } | gzip -9n >"$doc/changelog.gz"
