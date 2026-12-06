@@ -47,7 +47,10 @@ jobs:
           ref: ${{ github.job_workflow_sha }} # same version as this workflow
           path: .deb-tools
 
+      # Only for projects with Go: a package of files only (GO_MAIN= in
+      # packaging/deb.conf, e.g. Python scripts) has no go.mod.
       - uses: actions/setup-go@v7
+        if: hashFiles(inputs.go-version-file) != ''
         with:
           go-version-file: ${{ inputs.go-version-file }}
 
