@@ -1,0 +1,88 @@
+# Reusable workflow: publish .deb files that the caller built itself to the S3
+# apt repository. For projects that cannot use deb.yml's build (e.g. a Rust
+# build in a container with its own tests); deb.yml's publish job is the same.
+#
+# The caller's build job uploads its packages as an artifact (default name
+# "deb"), then:
+#
+#   jobs:
+#     build:
+#       ...
+#       - uses: actions/upload-artifact@v7
+#         with: {name: deb, path: dist/*.deb}
+#     publish:
+#       needs: build
+#       if: github.ref_type == 'tag'
+#       uses: jsol/deb-tools/.github/workflows/apt-publish.yml@v1
+#       secrets: inherit
+#
+# Settings and secrets as for deb.yml, in the "apt" environment (README.md).
+# Publishing is skipped, with a notice, when the APT_* secrets are not set.
+name: apt-publish
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: Name of the artifact holding the .deb files
+        type: string
+        default: deb
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment: apt # optional protection rules; the secrets can live here
+    # One publisher at a time per project. Other projects sharing the apt repo
+    # are handled by apt-publish re-checking Release before uploading.
+    concurrency:
+      group: apt-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check out deb-tools
+        uses: actions/checkout@v7
+        with:
+          repository: jsol/deb-tools
+          ref: ${{ github.job_workflow_sha }} # same version as this workflow
+          path: .deb-tools
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: .deb-tools/go.mod
+          cache-dependency-path: .deb-tools/go.sum
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+          path: dist
+
+      - name: Publish to apt repository
+        env:
+          # Not confidential: variables work too (a secret takes precedence).
+          APT_S3_ENDPOINT: ${{ secrets.APT_S3_ENDPOINT || vars.APT_S3_ENDPOINT }}
+          APT_S3_BUCKET: ${{ secrets.APT_S3_BUCKET || vars.APT_S3_BUCKET }}
+          APT_S3_ACCESS_KEY_ID: ${{ secrets.APT_S3_ACCESS_KEY_ID }}
+          APT_S3_SECRET_ACCESS_KEY: ${{ secrets.APT_S3_SECRET_ACCESS_KEY }}
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          APT_SIGNING_KEY_PASSPHRASE: ${{ secrets.APT_SIGNING_KEY_PASSPHRASE }}
+          APT_S3_REGION: ${{ vars.APT_S3_REGION }}
+          APT_SUITE: ${{ vars.APT_SUITE }}
+          APT_COMPONENT: ${{ vars.APT_COMPONENT }}
+          APT_ORIGIN: ${{ vars.APT_ORIGIN }}
+          APT_LABEL: ${{ vars.APT_LABEL }}
+          APT_KEY_FILE: ${{ vars.APT_KEY_FILE }}
+        run: |
+          # Empty optional settings would override the script's defaults.
+          for v in APT_S3_REGION APT_SUITE APT_COMPONENT APT_ORIGIN APT_LABEL APT_KEY_FILE APT_SIGNING_KEY_PASSPHRASE; do
+            [ -n "${!v}" ] || unset "$v"
+          done
+          ls dist/*.deb >/dev/null || { echo "no .deb files in the artifact"; exit 1; }
+          (cd .deb-tools && go build -trimpath -o "$RUNNER_TEMP/apt-publish" ./cmd/apt-publish)
+          code=0
+          "$RUNNER_TEMP/apt-publish" dist/*.deb || code=$?
+          if [ "$code" = 78 ]; then
+            echo "::notice::apt publishing skipped: APT_* secrets are not configured"
+            exit 0
+          fi
+          exit "$code"

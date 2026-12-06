@@ -9,6 +9,7 @@ projects: each project only keeps a `packaging/deb.conf` and a short workflow.
 | `build-deb.sh` | Builds `<project>/dist/*.deb`, from `packaging/deb.conf` or the project's own `debian/`. |
 | `cmd/apt-publish` | Go tool that adds `.deb` files to the apt repository, keeping other packages. |
 | `.github/workflows/deb.yml` | Reusable workflow: build, lint, release, publish. |
+| `.github/workflows/apt-publish.yml` | Reusable workflow: publish .deb files a project built itself (an artifact). |
 | `build-site.sh` | Builds a Hugo site from its `site.conf`; `--publish` syncs it to its bucket. |
 | `cmd/site-publish` | Go tool that mirrors a built site into an S3 website bucket. |
 | `.github/workflows/hugo.yml` | Reusable workflow: build a Hugo site, publish it on tags. |
